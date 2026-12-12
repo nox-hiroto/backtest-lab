@@ -1,0 +1,17 @@
+# 取引所データ・結果は同梱しない
+*.csv
+data/
+exports/
+*.png
+
+# 個人の設定・記録
+*config*.json
+*.jsonl
+*.sqlite3
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
