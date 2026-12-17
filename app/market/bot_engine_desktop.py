@@ -356,7 +356,11 @@ class BotEngineDesktopApp(tk.Tk):
         self.funding_rate_var = tk.StringVar(value="0.0")
         self.tp_pct_var = tk.StringVar(value="5.0")
         self.sl_pct_var = tk.StringVar(value="3.0")
-        self.fee_rate_var = tk.StringVar(value="0.0")
+        # 手数料・滑りの既定は BOT Engine 本体と同じ（記事の成績はこの既定で出している）。
+        # 手数料 0 だと往復の費用を踏まない架空の成績になるので、実レートより少し厳しめに置く。
+        self.fee_rate_var = tk.StringVar(value="0.00075")      # テイカー（成行）。率：0.00075 = 0.075%
+        self.maker_fee_var = tk.StringVar(value="0.0003")      # メイカー（指値の利確など）。率。空ならテイカーと同じ
+        self.slippage_var = tk.StringVar(value="0.1")          # 1回の約定で不利にずれる %（この欄だけ %）
         self.exit_mode_var = tk.StringVar(value="TP/SL（利確・損切り）")
         self.allow_short_var = tk.BooleanVar(value=False)
 
@@ -861,7 +865,7 @@ class BotEngineDesktopApp(tk.Tk):
         self._form_row(settings_grid, "建玉比率 (%)", ttk.Entry(settings_grid, textvariable=self.position_size_var), 0, 2)
         self._form_row(settings_grid, "TP (%)", ttk.Entry(settings_grid, textvariable=self.tp_pct_var), 1, 0)
         self._form_row(settings_grid, "SL (%)", ttk.Entry(settings_grid, textvariable=self.sl_pct_var), 1, 2)
-        self._form_row(settings_grid, "手数料率", ttk.Entry(settings_grid, textvariable=self.fee_rate_var), 2, 0)
+        self._form_row(settings_grid, "手数料率（テイカー）", ttk.Entry(settings_grid, textvariable=self.fee_rate_var), 2, 0)
         self._form_row(
             settings_grid,
             "決済モード",
@@ -890,6 +894,18 @@ class BotEngineDesktopApp(tk.Tk):
         )
         self._form_row(settings_grid, "レバレッジ倍率", ttk.Entry(settings_grid, textvariable=self.leverage_var), 4, 2)
         self._form_row(settings_grid, "資金調達率 (%/8h)", ttk.Entry(settings_grid, textvariable=self.funding_rate_var), 5, 0)
+        self._form_row(settings_grid, "メイカー手数料率", ttk.Entry(settings_grid, textvariable=self.maker_fee_var), 6, 0)
+        self._form_row(settings_grid, "スリッページ (%)", ttk.Entry(settings_grid, textvariable=self.slippage_var), 6, 2)
+        tk.Label(
+            settings_grid,
+            text="手数料の2欄は率（0.00075 = 0.075%）、スリッページだけ %。利確の指値はメイカー、損切り・シグナル決済の成行はテイカー。",
+            bg=PALETTE["panel_alt"],
+            fg=PALETTE["muted"],
+            font=(FONT_NAME, 9),
+            anchor="w",
+            justify="left",
+            wraplength=520,
+        ).grid(row=7, column=0, columnspan=4, sticky="w")
 
         params_card = self._card(
             parent,
@@ -2642,6 +2658,8 @@ class BotEngineDesktopApp(tk.Tk):
             "tp_pct": float(self.tp_pct_var.get()),
             "sl_pct": float(self.sl_pct_var.get()),
             "fee_rate": float(self.fee_rate_var.get()),
+            "maker_fee_rate": (max(0.0, float(self.maker_fee_var.get())) if str(self.maker_fee_var.get()).strip() else None),
+            "slippage_pct": max(0.0, float(self.slippage_var.get() or "0")),
             "exit_mode": str(self.exit_mode_var.get() or "TP/SL（利確・損切り）"),
             "allow_short": bool(self.allow_short_var.get()),
             "lev_mode": str(self.lev_mode_var.get() or LEV_SPOT),
@@ -2692,6 +2710,8 @@ class BotEngineDesktopApp(tk.Tk):
                     exit_mode=str(settings["exit_mode"]),
                     allow_short=bool(settings["allow_short"]),
                     fee_rate=float(settings["fee_rate"]),
+                    slippage_pct=float(settings["slippage_pct"]),
+                    maker_fee_rate=settings["maker_fee_rate"],
                     initial_capital=float(settings["initial_capital"]),
                     position_size_pct=float(settings["position_size_pct"]),
                     lev_mode=str(settings["lev_mode"]),
@@ -2719,6 +2739,8 @@ class BotEngineDesktopApp(tk.Tk):
                     exit_mode="tp_sl" if "TP/SL" in str(settings["exit_mode"]) else "signal",
                     allow_short=bool(settings["allow_short"]),
                     fee_rate=float(settings["fee_rate"]),
+                    slippage_pct=float(settings["slippage_pct"]),
+                    maker_fee_rate=settings["maker_fee_rate"],
                     algo_params=params,
                 )
                 metrics = build_backtest_metrics(result, float(settings["initial_capital"]))
@@ -2916,6 +2938,8 @@ class BotEngineDesktopApp(tk.Tk):
                 exit_mode=str(settings["exit_mode"]),
                 allow_short=bool(settings["allow_short"]),
                 fee_rate=float(settings["fee_rate"]),
+                slippage_pct=float(settings.get("slippage_pct") or 0.0),
+                maker_fee_rate=settings.get("maker_fee_rate"),
                 initial_capital=float(settings["initial_capital"]),
                 position_size_pct=float(settings["position_size_pct"]),
                 lev_mode=str(settings.get("lev_mode") or LEV_SPOT),
@@ -3160,6 +3184,8 @@ class BotEngineDesktopApp(tk.Tk):
             "tp_pct": str(self.tp_pct_var.get() or "").strip(),
             "sl_pct": str(self.sl_pct_var.get() or "").strip(),
             "fee_rate": str(self.fee_rate_var.get() or "").strip(),
+            "maker_fee_rate": str(self.maker_fee_var.get() or "").strip(),
+            "slippage_pct": str(self.slippage_var.get() or "").strip(),
             "exit_mode": str(self.exit_mode_var.get() or "").strip(),
             "allow_short": bool(self.allow_short_var.get()),
             "lev_mode": str(self.lev_mode_var.get() or "").strip(),
