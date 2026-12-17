@@ -263,12 +263,12 @@ def execute_algo(code: str, df: pd.DataFrame, params: dict) -> pd.Series:
 
     # バグ修正①: bool.shift() で dtype が object になる場合の安全変換
     signals = signals.reindex(df.index).fillna(0)
-    signals = pd.to_numeric(signals, errors="coerce").fillna(0).astype(int)
+    signals = pd.to_numeric(signals, errors="raise").fillna(0)
 
     # バックテスト側は sig == 1 / sig == -1 しか見ない。2 や 0.5 を返しても
     # 一致せず、エントリーが一件も起きないまま「シグナル0件」で終わる。
     # 黙って捨てると原因に辿り着けないので、ここで止める。
-    extra = sorted({int(v) for v in pd.unique(signals.to_numpy())} - {-1, 0, 1})
+    extra = sorted(set(pd.unique(signals.to_numpy()).tolist()) - {-1, 0, 1})
     if extra:
         dropped = int(signals.isin(extra).sum())
         raise ValueError(
@@ -277,7 +277,7 @@ def execute_algo(code: str, df: pd.DataFrame, params: dict) -> pd.Series:
             "エンジンは 1 と -1 しか見ないため、この値は取引になりません。\n"
             "強弱を付けたい場合は値ではなく POSITION_SIZE_PCT で調整してください。"
         )
-    return signals
+    return signals.astype(int)
 
 # 「建玉を閉じるだけ」を表すシグナル値。
 #
@@ -775,7 +775,8 @@ def _score_sort_key(item: dict) -> float:
     if value is None:
         return -1e18
     try:
-        return float(value)
+        score = float(value)
+        return -math.inf if math.isnan(score) else score
     except (TypeError, ValueError):
         return -1e18
 
@@ -904,9 +905,9 @@ def _tp_hit_for_direction(entry_price: float, tp_pct: float, direction: int, hig
     if tp_pct <= 0:
         return False, None
     tp_price = _tp_price_for_direction(entry_price, tp_pct, direction)
-    if direction == 1 and high_price >= tp_price:
+    if direction == 1 and (high_price >= tp_price or math.isclose(high_price, tp_price, rel_tol=2e-15)):
         return True, tp_price
-    if direction == -1 and low_price <= tp_price:
+    if direction == -1 and (low_price <= tp_price or math.isclose(low_price, tp_price, rel_tol=2e-15)):
         return True, tp_price
     return False, None
 
@@ -914,9 +915,9 @@ def _sl_hit_for_direction(entry_price: float, sl_pct: float, direction: int, hig
     if sl_pct <= 0:
         return False, None
     sl_price = _sl_price_for_direction(entry_price, sl_pct, direction)
-    if direction == 1 and low_price <= sl_price:
+    if direction == 1 and (low_price <= sl_price or math.isclose(low_price, sl_price, rel_tol=2e-15)):
         return True, sl_price
-    if direction == -1 and high_price >= sl_price:
+    if direction == -1 and (high_price >= sl_price or math.isclose(high_price, sl_price, rel_tol=2e-15)):
         return True, sl_price
     return False, None
 
@@ -984,6 +985,25 @@ def _size_scale_at(series: np.ndarray | None, bar_index: int) -> float:
     return float(series[bar_index])
 
 
+def _bar_open(df, i):
+    if "open" not in df:
+        return None
+    value = float(df["open"].iat[i])
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _opening_exit(pos, mode, opening, direction, tp, sl, tp_pct, sl_pct, ts, i, close_fn):
+    """発注済みの保護注文。足中の前後関係が不明でも始値の到達は先に扱える。"""
+    if opening is None or mode not in {"tp_sl", "tp_sl_or_signal", "staged"}:
+        return False
+    qty = pos.get("position_qty", pos.get("qty", 0.))
+    if sl is not None and ((opening - sl) * direction <= 0 or math.isclose(opening, sl, rel_tol=2e-15)):
+        return close_fn(pos, qty, opening, f"損切り -{sl_pct:g}%（始値）", ts, i)
+    if mode != "staged" and tp is not None and ((opening - tp) * direction >= 0 or math.isclose(opening, tp, rel_tol=2e-15)):
+        return close_fn(pos, qty, opening, f"利確 +{tp_pct:g}%（始値）", ts, i)
+    return False
+
+
 def _apply_dynamic_exits(
     pos: dict[str, Any],
     direction: int,
@@ -995,13 +1015,14 @@ def _apply_dynamic_exits(
     bar_i: int,
     exit_cfg: dict[str, Any],
     close_fn,
+    opening: float | None = None,
 ) -> bool:
-    """保有中に動く決済（建値・トレーリング・時間切れ）を評価する。
+    """保有中に動く決済（建値・トレーリング）を評価する。
 
     アルゴは自分の建玉を見られないので、この手の「持っている間の判断」は
     エンジン側が持つしかない。決済したら True を返す。
 
-    同じバーで複数当たり得るので、不利な順（建値 → トレーリング → 時間切れ）
+    時間切れは足中の全注文を処理してから判定する。建値 → トレーリングの順
     に見る。有利な方を先に採ると成績を甘く見積もることになる。
     """
     if entry_price <= 0:
@@ -1011,8 +1032,7 @@ def _apply_dynamic_exits(
     trail_activate = float(exit_cfg.get("trail_activate_pct", 0.0) or 0.0)
     be_trigger = float(exit_cfg.get("breakeven_trigger_pct", 0.0) or 0.0)
     be_offset = float(exit_cfg.get("breakeven_offset_pct", 0.0) or 0.0)
-    max_hold = int(exit_cfg.get("max_hold_bars", 0) or 0)
-    if trail_pct <= 0 and be_trigger <= 0 and max_hold <= 0:
+    if trail_pct <= 0 and be_trigger <= 0:
         return False
 
     # 足の中の順番は分からないので、建玉に不利な順と決める（2026-11-25）：
@@ -1031,12 +1051,15 @@ def _apply_dynamic_exits(
     def crossed(level: float, price: float) -> bool:
         return price <= level if direction == 1 else price >= level
 
+    def stop_fill(level):
+        return opening if opening is not None and crossed(level, opening) else level
+
     # 建値ストップ: 一度発動したら、以後は建値割れで切る。
     if be_trigger > 0:
         be_price = entry_price * (1.0 + be_offset / 100.0 * direction)
         be_label = f"建値ストップ（+{be_trigger:g}%到達後）"
         if pos.get("breakeven_armed") and crossed(be_price, worst_price):
-            close_fn(pos, qty(), be_price, be_label, exit_ts, bar_i)
+            close_fn(pos, qty(), stop_fill(be_price), be_label, exit_ts, bar_i)
             return True
         if not pos.get("breakeven_armed") and best_profit_pct >= be_trigger:
             pos["breakeven_armed"] = True
@@ -1051,7 +1074,7 @@ def _apply_dynamic_exits(
         if pos.get("trail_armed"):
             prev_stop = prev_peak * (1.0 - trail_pct / 100.0 * direction)
             if crossed(prev_stop, worst_price):
-                close_fn(pos, qty(), prev_stop, trail_label, exit_ts, bar_i)
+                close_fn(pos, qty(), stop_fill(prev_stop), trail_label, exit_ts, bar_i)
                 return True
         peak = max(prev_peak, best_price) if direction == 1 else min(prev_peak, best_price)
         pos["peak_price"] = peak
@@ -1063,13 +1086,6 @@ def _apply_dynamic_exits(
                 close_fn(pos, qty(), stop_price, trail_label, exit_ts, bar_i)
                 return True
 
-    # 時間切れ: N本持って決着しなければ終値で手仕舞う。
-    if max_hold > 0:
-        held = bar_i - int(pos.get("entry_idx", bar_i))
-        if held >= max_hold:
-            close_fn(pos, qty(), close_price,
-                     f"時間切れ {max_hold}本", exit_ts, bar_i)
-            return True
     return False
 
 
@@ -1081,7 +1097,7 @@ _MAKER_EXIT_KEYWORDS = ("利確",)
 
 # 名前に「利確」を含むが実体は成行の決済。除外リストが先に効く。
 # 「段階利確SL」は段階利確の途中で損切りに当たったもので、板を食う側。
-_TAKER_EXIT_KEYWORDS = ("SL", "損切")
+_TAKER_EXIT_KEYWORDS = ("SL", "損切", "（終値）")
 
 
 def _is_maker_exit(exit_reason: object) -> bool:
@@ -1138,7 +1154,7 @@ def _resolve_tp_sl(
     if tp_hit and sl_hit and tp_price is not None and sl_price is not None:
         tp_dist = abs(tp_price - entry_price)
         sl_dist = abs(sl_price - entry_price)
-        if sl_dist <= tp_dist:
+        if sl_dist <= tp_dist or math.isclose(sl_price, entry_price - (tp_price - entry_price), rel_tol=2e-15):
             # SL の方がエントリーに近い → SL を優先
             return False, None, True, sl_price
         else:
@@ -1158,11 +1174,9 @@ def _and_signal_fill(
     損切りは浅く・利確は小さく記録される（BTC 1時間足で、終値−26%の損失が
     −2%と記録されていた）。
 
-    線がこの足の値幅の中にあれば、従来どおり線の価格で約定する。外にあれば、
-    シグナルでの成行決済として、この足の終値で約定する。
+    合図が確定するのは終値。線は条件判定だけに使い、同じ足の過去の
+    タッチで決済しない。旧エンジンの成行モデルにそろえて終値を使う。
     """
-    if low_price <= line_price <= high_price:
-        return line_price, reason
     return close_price, f"{reason}（終値）"
 
 
@@ -1270,6 +1284,8 @@ def _run_backtest_independent_legs(
             return 0.0, 0.0, 0.0
         # バーごとの倍率。荒れる予測の場面で建玉を小さくするために使う。
         scale = _size_scale_at(size_scale_series, bar_index)
+        if position_size_pct <= 0 or scale <= 0:
+            return 0.0, 0.0, 0.0
         target_alloc = max(float(capital) * position_size_pct * scale / 100.0,
                            min_entry_usd)
         gross_alloc = min(target_alloc, available_entry_usd)
@@ -1280,7 +1296,7 @@ def _run_backtest_independent_legs(
             return 0.0, 0.0, 0.0
         scale = exposure_cap.entry_scale(
             capital=capital, positions=positions, mark=mark,
-            fill_price=_apply_slippage(mark, direction, slippage_pct, is_entry=True),
+            fill_price=mark if order_type == "limit" else _apply_slippage(mark, direction, slippage_pct, is_entry=True),
             direction=direction, notional=pos_usd, entry_fee=entry_fee,
             gross_budget=gross_alloc, min_entry_usd=min_entry_usd,
         )
@@ -1299,7 +1315,8 @@ def _run_backtest_independent_legs(
         signal_ts,
         wait_bars: int,
     ) -> dict[str, Any]:
-        entry_price = _apply_slippage(entry_price, direction, slippage_pct, is_entry=True)
+        if order_type != "limit":
+            entry_price = _apply_slippage(entry_price, direction, slippage_pct, is_entry=True)
         pos_qty = (pos_usd / entry_price) if entry_price else 0.0
         leg = {
             "entry_idx": entry_idx,
@@ -1388,7 +1405,8 @@ def _run_backtest_independent_legs(
             return False
 
         direction = int(target_pos.get("direction", 1) or 1)
-        exit_price = _apply_slippage(exit_price, direction, slippage_pct, is_entry=False)
+        if not _is_maker_exit(exit_reason):
+            exit_price = _apply_slippage(exit_price, direction, slippage_pct, is_entry=False)
         entry_price = float(target_pos.get("entry_price", 0.0) or 0.0)
         position_usd = float(target_pos.get("position_usd", 0.0) or 0.0)
         qty_share = qty / current_qty if current_qty > 0 else 0.0
@@ -1401,12 +1419,14 @@ def _run_backtest_independent_legs(
         exit_fee = exit_notional * (maker_rate if _is_maker_exit(exit_reason)
                                     else taker_rate)
         total_fee_paid += exit_fee
-        pnl_pct = ((exit_price - entry_price) / entry_price * 100 * direction) if entry_price else 0.0
         pnl_usd = gross_pnl_usd - exit_fee
         capital += pnl_usd
 
         entry_fee_remaining = float(target_pos.get("entry_fee_remaining", target_pos.get("entry_fee", 0.0)) or 0.0)
         entry_fee_share = entry_fee_remaining * qty_share
+        # 口座は建てた時に控除済み。明細には今回の数量分だけ配賦する。
+        pnl_usd -= entry_fee_share
+        pnl_pct = 100 * pnl_usd / (usd_share + entry_fee_share)
         bars_held = bar_i - int(target_pos.get("entry_idx", bar_i))
         trades.append({
             "entry_time": target_pos["entry_time"],
@@ -1490,8 +1510,12 @@ def _run_backtest_independent_legs(
             # ── 保有中に動く決済。TP/SL より先に見る ──
             # 建値・トレーリングは「損切りを引き上げる」動きなので、
             # 元のSLより手前で当たる。先に評価しないと元のSLに食われる。
+            opening = _bar_open(df, i)
+            if _opening_exit(pos, resolved_exit_mode, opening, direction, tp_price, sl_price,
+                             pos_tp_pct, pos_sl_pct, idx, i, _close_position_qty):
+                continue
             if _apply_dynamic_exits(pos, direction, entry_price, high_price, low_price,
-                                    close_price, idx, i, exit_cfg, _close_position_qty):
+                                    close_price, idx, i, exit_cfg, _close_position_qty, opening):
                 continue
 
             if uses_staged_exit:
@@ -1582,6 +1606,12 @@ def _run_backtest_independent_legs(
                         _close_position_qty(pos, close_qty, *_and_signal_fill(
                             sl_price, high_price, low_price, close_price,
                             f"損切り -{pos_sl_pct:g}% + シグナル"), idx, i)
+
+            # 足中の決済より後。段階利確済みなら残りだけを終値で閉じる。
+            limit = int(exit_cfg.get("max_hold_bars", 0) or 0)
+            if limit > 0 and i - int(pos["entry_idx"]) >= limit and _position_is_open(positions, pos):
+                _close_position_qty(pos, pos.get("position_qty", pos.get("qty", 0.)),
+                                    close_price, f"時間切れ {limit}本", idx, i)
 
         if positions and pyramiding_cfg.get("enabled") and order_type == "market":
             signal_direction = _entry_direction(sig)
@@ -2156,8 +2186,11 @@ def _run_backtest_leveraged_independent_legs(
         used_margin = sum(float(pos.get("margin", 0.0) or 0.0) for pos in positions)
         return max(0.0, float(cap) - used_margin)
 
-    def _calc_leveraged_entry_values(mark: float, direction: int) -> tuple[float, float, float, float]:
+    def _calc_leveraged_entry_values(bar_index: int, mark: float, direction: int) -> tuple[float, float, float, float]:
         min_entry_usd = float(pyramiding_cfg.get("min_entry_usd", 10.0) or 10.0)
+        size_pct = position_size_pct * _size_scale_at(size_scale_series, bar_index)
+        if size_pct <= 0:
+            return 0.0, 0.0, 0.0, 0.0
         available_margin_budget = _available_margin_budget()
         if available_margin_budget + 1e-9 < min_entry_usd:
             return 0.0, 0.0, 0.0, 0.0
@@ -2165,12 +2198,12 @@ def _run_backtest_leveraged_independent_legs(
             equity, _ = exposure_cap.account_at_mark(cap, positions, mark)
             if not math.isfinite(equity) or equity <= 0:
                 return 0.0, 0.0, 0.0, 0.0
-            target_margin = equity * position_size_pct / 100.0 / lev
+            target_margin = equity * size_pct / 100.0 / lev
             # A minimum is a rejection threshold, never an instruction to upsize.
             if not math.isfinite(target_margin) or target_margin + 1e-9 < min_entry_usd:
                 return 0.0, 0.0, 0.0, 0.0
         else:
-            target_margin = max(float(cap) * position_size_pct / 100.0, min_entry_usd)
+            target_margin = max(float(cap) * size_pct / 100.0, min_entry_usd)
         gross_margin = min(target_margin, available_margin_budget)
         notional = gross_margin * lev
         entry_fee = notional * (maker_rate if order_type == "limit" else taker_rate)
@@ -2179,7 +2212,7 @@ def _run_backtest_leveraged_independent_legs(
             return 0.0, 0.0, 0.0, 0.0
         scale = exposure_cap.entry_scale(
             capital=cap, positions=positions, mark=mark,
-            fill_price=_apply_slippage(mark, direction, slippage_pct, is_entry=True),
+            fill_price=mark if order_type == "limit" else _apply_slippage(mark, direction, slippage_pct, is_entry=True),
             direction=direction, notional=notional, entry_fee=entry_fee,
             gross_budget=gross_margin, min_entry_usd=min_entry_usd,
         )
@@ -2200,7 +2233,8 @@ def _run_backtest_leveraged_independent_legs(
         signal_ts,
         wait_bars: int,
     ) -> dict[str, Any]:
-        entry_price = _apply_slippage(entry_price, direction, slippage_pct, is_entry=True)
+        if order_type != "limit":
+            entry_price = _apply_slippage(entry_price, direction, slippage_pct, is_entry=True)
         liq_p = _liq_price(entry_price, direction)
         qty = (notional / entry_price) if entry_price else 0.0
         leg = {
@@ -2252,6 +2286,43 @@ def _run_backtest_leveraged_independent_legs(
             pyramiding_add_count += 1
         max_entry_leg_count = max(max_entry_leg_count, len(_positions_for_direction(positions, direction)))
 
+    # 累積料率を一度だけ構築する。各足で履歴全体を走査しない。
+    use_events = funding_history is not None and not funding_history.empty
+    if use_events:
+        history = funding_history.sort_index()
+        if not isinstance(history.index, pd.DatetimeIndex) or history.index.has_duplicates or history.index.hasnans:
+            raise ValueError("資金調達時刻に欠損・重複があります")
+        if "funding_rate" in history:
+            rates = pd.to_numeric(history["funding_rate"])
+        elif "funding_rate_pct" in history:
+            rates = pd.to_numeric(history["funding_rate_pct"]) / 100.0
+        else:
+            raise ValueError("資金調達料は funding_rate（小数）または funding_rate_pct（百分率）で指定してください")
+        if not np.isfinite(rates.to_numpy(dtype=float)).all():
+            raise ValueError("資金調達料率が不正です")
+        sums = np.r_[0., rates.to_numpy(dtype=float).cumsum()]
+        times = history.index
+        if times.tz is not None:
+            times = times.tz_convert("Asia/Tokyo").tz_localize(None)
+
+    def _settle(pos, stamp, bar):
+        nonlocal cap, total_fr_cost
+        prev = int(pos.get("last_settle_bar", pos["entry_idx"]))
+        if use_events:
+            def cumulative(when):
+                t = pd.Timestamp(when)
+                if t.tzinfo is not None:
+                    t = t.tz_convert("Asia/Tokyo").tz_localize(None)
+                return sums[times.searchsorted(t, side="right")]
+            rate = cumulative(stamp) - cumulative(pos.get("last_settle_time", pos["entry_time"]))
+        else:
+            rate = (bar - prev) * bar_minutes / 480.0 * funding_rate_per_8h / 100.0
+        amount = float(pos["notional"]) * pos["direction"] * rate
+        pos["last_settle_time"], pos["last_settle_bar"] = stamp, bar
+        pos["open_funding"] = pos.get("open_funding", 0.) + amount
+        total_fr_cost += amount
+        cap -= amount
+
     def _close_position_qty(target_pos: dict[str, Any], qty_to_close: float, exit_price: float, exit_reason: str, exit_ts, bar_i: int) -> bool:
         nonlocal cap, total_fee_paid, total_fr_cost
 
@@ -2268,7 +2339,7 @@ def _run_backtest_leveraged_independent_legs(
 
         direction = int(target_pos.get("direction", 1) or 1)
         # ロスカット価格は板が飛んだ後なので、スリッページを二重に乗せない。
-        if "ロスカット" not in str(exit_reason):
+        if "ロスカット" not in str(exit_reason) and not _is_maker_exit(exit_reason):
             exit_price = _apply_slippage(exit_price, direction, slippage_pct, is_entry=False)
         entry = float(target_pos.get("entry_price", 0.0) or 0.0)
         current_margin = float(target_pos.get("margin", 0.0) or 0.0)
@@ -2279,56 +2350,30 @@ def _run_backtest_leveraged_independent_legs(
         legs_snapshot = [dict(leg) for leg in (target_pos.get("legs") or []) if isinstance(leg, dict)]
         entry_leg_count = max(1, len(legs_snapshot))
 
-        raw_pnl_pct = (exit_price - entry) / entry * direction * 100 if entry else 0.0
-        lev_pnl_pct = raw_pnl_pct * lev
-        pnl_usd = margin_share * lev_pnl_pct / 100.0
+        pnl_usd = (exit_price - entry) * qty * direction
 
         exit_notional = abs(qty * exit_price)
         exit_fee = exit_notional * (maker_rate if _is_maker_exit(exit_reason)
                                     else taker_rate)
         bars_held = max(0, bar_i - int(target_pos.get("entry_idx", bar_i)))
-        fr_cost_usd = 0.0
-        if legs_snapshot:
-            for leg in legs_snapshot:
-                leg_open_notional = float(leg.get("open_notional", leg.get("notional", 0.0)) or 0.0)
-                if leg_open_notional <= 1e-12:
-                    continue
-                leg_entry_idx = int(leg.get("entry_idx", target_pos.get("entry_idx", bar_i)) or bar_i)
-                leg_bars_held = max(0, bar_i - leg_entry_idx)
-                fr_cost_usd += _calc_funding_cost(
-                    notional=leg_open_notional * qty_share,
-                    direction=direction,
-                    entry_time=leg.get("entry_time", target_pos.get("entry_time")),
-                    exit_time=exit_ts,
-                    funding_history=funding_history,
-                    funding_rate_per_8h=funding_rate_per_8h,
-                    bars_held=leg_bars_held,
-                    bar_minutes=bar_minutes,
-                )
-        else:
-            fr_cost_usd = _calc_funding_cost(
-                notional=exit_notional,
-                direction=direction,
-                entry_time=target_pos.get("entry_time"),
-                exit_time=exit_ts,
-                funding_history=funding_history,
-                funding_rate_per_8h=funding_rate_per_8h,
-                bars_held=bars_held,
-                bar_minutes=bar_minutes,
-            )
+        _settle(target_pos, exit_ts, bar_i)
+        fr_cost_usd = target_pos["open_funding"] * qty_share
+        target_pos["open_funding"] -= fr_cost_usd
         total_fee_paid += exit_fee
-        total_fr_cost += fr_cost_usd
         pnl_usd -= exit_fee
-        pnl_usd -= fr_cost_usd
 
         if "ロスカット" in exit_reason:
             pnl_usd = max(pnl_usd, -margin_share)
 
-        cap += pnl_usd
-        cap = max(cap, 0.0)
+        # 残高下限の適用後に実際に動いた金額を明細に使う。
+        previous_cap = cap
+        cap = max(cap + pnl_usd, 0.0)
+        pnl_usd = cap - previous_cap
 
         entry_fee_remaining = float(target_pos.get("entry_fee_remaining", target_pos.get("entry_fee", 0.0)) or 0.0)
         entry_fee_share = entry_fee_remaining * qty_share
+        pnl_usd -= entry_fee_share + fr_cost_usd
+        lev_pnl_pct = 100 * pnl_usd / (margin_share + entry_fee_share)
         trades.append({
             "entry_time": target_pos["entry_time"],
             "exit_time": exit_ts,
@@ -2410,6 +2455,9 @@ def _run_backtest_leveraged_independent_legs(
                 if not positions:
                     break
 
+        for pos in positions:
+            _settle(pos, idx, i)
+
         if positions and margin_mode == "isolated":
             for pos in list(positions):
                 if not _position_is_open(positions, pos):
@@ -2437,9 +2485,13 @@ def _run_backtest_leveraged_independent_legs(
             tp_hit, tp_price = _tp_hit_for_direction(entry, pos_tp_pct, direction, h_price, l_price)
             sl_hit, sl_price = _sl_hit_for_direction(entry, pos_sl_pct, direction, h_price, l_price)
 
-            # 建値・トレーリング・時間切れは TP/SL より先に見る（現物側と同じ理由）
+            # 既存の建値・トレーリングを評価し、時間切れは最後に扱う。
+            opening = _bar_open(df, i)
+            if _opening_exit(pos, resolved_exit_mode, opening, direction, tp_price, sl_price,
+                             pos_tp_pct, pos_sl_pct, idx, i, _close_position_qty):
+                continue
             if _apply_dynamic_exits(pos, direction, entry, h_price, l_price,
-                                    c_price, idx, i, exit_cfg, _close_position_qty):
+                                    c_price, idx, i, exit_cfg, _close_position_qty, opening):
                 continue
 
             if uses_staged_exit:
@@ -2531,6 +2583,12 @@ def _run_backtest_leveraged_independent_legs(
                             sl_price, h_price, l_price, c_price,
                             f"損切り -{pos_sl_pct:g}% + シグナル"), idx, i)
 
+            # 足中の決済より後。段階利確済みなら残りだけを終値で閉じる。
+            limit = int(exit_cfg.get("max_hold_bars", 0) or 0)
+            if limit > 0 and i - int(pos["entry_idx"]) >= limit and _position_is_open(positions, pos):
+                _close_position_qty(pos, pos.get("position_qty", pos.get("qty", 0.)),
+                                    c_price, f"時間切れ {limit}本", idx, i)
+
         if positions and pyramiding_cfg.get("enabled") and order_type == "market" and cap > 0:
             signal_direction = _entry_direction(sig)
             matching_positions = _positions_for_direction(positions, signal_direction) if signal_direction != 0 else []
@@ -2543,7 +2601,7 @@ def _run_backtest_leveraged_independent_legs(
                 and (i - last_add_idx) >= int(pyramiding_cfg.get("add_interval_bars", 0) or 0)
             )
             if can_add:
-                gross_margin, entry_fee, margin, notional = _calc_leveraged_entry_values(c_price, signal_direction)
+                gross_margin, entry_fee, margin, notional = _calc_leveraged_entry_values(i, c_price, signal_direction)
                 if gross_margin <= 0 or margin <= 0 or notional <= 0:
                     pyramiding_skip_min_entry_count += 1
                 else:
@@ -2580,7 +2638,7 @@ def _run_backtest_leveraged_independent_legs(
                 limit_price = float(pending.get("limit_price", c_price) or c_price)
                 if _limit_price_touched(l_price, h_price, limit_price):
                     pending_order = None
-                    gross_margin, entry_fee, margin, notional = _calc_leveraged_entry_values(limit_price, pending_direction)
+                    gross_margin, entry_fee, margin, notional = _calc_leveraged_entry_values(i, limit_price, pending_direction)
                     if gross_margin <= 0 or margin <= 0 or notional <= 0:
                         pyramiding_skip_min_entry_count += 1
                     else:
@@ -2636,7 +2694,7 @@ def _run_backtest_leveraged_independent_legs(
                     if pending_order is not None:
                         limit_order_placed_count += 1
                 else:
-                    gross_margin, entry_fee, margin, notional = _calc_leveraged_entry_values(c_price, direction)
+                    gross_margin, entry_fee, margin, notional = _calc_leveraged_entry_values(i, c_price, direction)
                     if gross_margin <= 0 or margin <= 0 or notional <= 0:
                         pyramiding_skip_min_entry_count += 1
                     else:
@@ -2705,6 +2763,7 @@ def _run_backtest_leveraged_independent_legs(
         last_ts = df.index[-1]
         for pos in list(positions):
             _close_position_qty(pos, float(pos.get("qty", 0.0) or 0.0), last_price, "期間終了（強制）", last_ts, len(df) - 1)
+        equity_curve[-1] = (last_ts, round(cap, 4))
 
     eq_df = pd.DataFrame(equity_curve, columns=["time", "equity"]).dropna()
     stats = _calc_stats(trades, initial_capital, cap, eq_df)

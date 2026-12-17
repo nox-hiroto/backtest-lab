@@ -20,6 +20,55 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import numpy as np
+
+
+def jst_times(values) -> pd.DatetimeIndex:
+    """価格CSVと画面の暦日はJST。タイムゾーン付きなら瞬間を保って変換する。"""
+    idx = pd.DatetimeIndex(values)
+    if idx.tz is not None:
+        idx = idx.tz_convert("Asia/Tokyo").tz_localize(None)
+    return idx
+
+
+def bar_step(frame, index) -> pd.Timedelta | None:
+    """変換後の足幅を優先する。元足幅と変換後の幅を取り違えない。"""
+    minutes = frame.attrs.get("bar_minutes")
+    if minutes and float(minutes) > 0:
+        return pd.Timedelta(minutes=float(minutes))
+    if len(index) > 1:
+        step = pd.Series(index).diff().median()
+        if pd.notna(step) and step > pd.Timedelta(0):
+            return step
+    minutes = frame.attrs.get("source_bar_minutes")
+    return pd.Timedelta(minutes=float(minutes)) if minutes and float(minutes) > 0 else None
+
+
+def outside_masks(frame, values, start, end):
+    """学習開始をまたぐ足は前側に含めず、終了日翌日0時の足から後側にする。"""
+    idx = jst_times(values)
+    step = bar_step(frame, idx)
+    start_day = jst_times([pd.Timestamp(start)])[0]
+    after_day = jst_times([pd.Timestamp(end)])[0] + pd.Timedelta(days=1)
+    return ((idx + step <= start_day) if step is not None else idx < start_day,
+            idx >= after_day)
+
+
+def _price_times(series):
+    if pd.api.types.is_numeric_dtype(series):
+        # 桁が混ざる場合に単位を推測して続行しない。
+        if series.isna().any() or not np.isfinite(series).all() or (series % 1 != 0).any():
+            raise ValueError("時刻は整数または日付で指定してください")
+        widths = series.astype("int64").astype(str).str.len().unique()
+        if len(widths) != 1:
+            raise ValueError("時刻の単位が混在しています")
+        if widths[0] == 8:
+            return pd.DatetimeIndex(pd.to_datetime(series.astype("int64").astype(str), format="%Y%m%d"))
+        unit = {10:"s", 13:"ms", 16:"us", 19:"ns"}.get(widths[0])
+        if not unit:
+            raise ValueError("数値時刻の単位が不明です")
+        return jst_times(pd.to_datetime(series, unit=unit, utc=True))
+    return jst_times(pd.to_datetime(series, errors="raise"))
 
 MARKET_HISTORY_COLUMNS = (
     "open_interest",
@@ -426,6 +475,7 @@ def _copy_unprefixed_aliases(
 # offset は「その足がどの時刻から始まるか」の寄せ。
 CSV_RESAMPLE_RULES: dict[str, tuple[str, str | None]] = {
     "1分": ("1min", None),
+    "3分": ("3min", None),
     "5分": ("5min", None),
     "15分": ("15min", None),
     "30分": ("30min", None),
@@ -475,6 +525,10 @@ def _median_bar_minutes(df: pd.DataFrame) -> int:
     if deltas.empty:
         return 0
     return max(1, int(round(deltas.median().total_seconds() / 60.0)))
+
+
+# 足りない足がこの割合を超えたら、休場のある市場とみなす
+SESSION_MARKET_SHORT_RATIO = 0.10
 
 
 def resample_ohlcv_df(df: pd.DataFrame, interval_label: str | None) -> pd.DataFrame:
@@ -528,6 +582,27 @@ def resample_ohlcv_df(df: pd.DataFrame, interval_label: str | None) -> pd.DataFr
     resampled = work.resample(rule, **resample_kwargs).agg(agg_map)
     # 取引が無い区間は OHLC が NaN になる。埋めずに落とす。
     resampled = resampled.dropna(subset=["open", "high", "low", "close"])
+    attrs["bar_minutes"] = bar_minutes_for_label(interval_label)
+    step = bar_step(df, work.index)
+    if step is not None:
+        ratio = pd.Timedelta(rule) / step
+        if ratio < 1 or not float(ratio).is_integer():
+            raise ValueError(
+                f"このCSVの足（約{step.total_seconds() / 60:g}分）からは「{interval_label}」を作れません。"
+                "元の足の整数倍になる時間足を選んでください。")
+        counts = work["close"].resample(rule, **resample_kwargs).count()
+        counts = counts[counts > 0]
+        short = counts.index[counts != int(ratio)]
+        attrs["incomplete_bars"] = tuple(t.isoformat() for t in short)
+        # 落とすのは、データの切れ目で途中までしか無い最初と最後の足だけ（2026-12-17）。
+        # 途中の穴は取引所の停止で、取引所の足にも入っているので残す。
+        # 株や金のように休場がある市場は、足りない足が普通なので何も落とさない
+        # （本数で落とすと、SOXLの1時間足から作った日足が0本になる）。
+        edges = [t for t in (counts.index[0], counts.index[-1]) if t in short]
+        if len(short.difference(edges)) <= len(counts) * SESSION_MARKET_SHORT_RATIO:
+            trimmed = resampled.loc[~resampled.index.isin(edges)]
+            # 全部が切れ目の足になるほど短いデータは、空にせずそのまま返す（incomplete_bars に印が残る）
+            resampled = trimmed if len(trimmed) else resampled
     resampled.attrs.update(attrs)
     return resampled
 
@@ -596,13 +671,33 @@ def load_ohlcv_csv_df(
             "必須: open / high / low / close / volume / time(任意)"
         )
 
-    df["time"] = pd.to_datetime(df["time"], errors="coerce")
-    df = df.dropna(subset=["time"]).set_index("time").sort_index()
+    df["time"] = _price_times(df["time"])
+    if df["time"].isna().any():
+        raise ValueError("時刻が欠落しています")
+    df = df.drop_duplicates().set_index("time").sort_index()
+    if df.index.has_duplicates:
+        raise ValueError("同じ時刻に複数の異なる価格行があります")
 
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    df = df.dropna(subset=["close"])
+    prices = ["open", "high", "low", "close"]
+    broken = ~np.isfinite(df[prices].to_numpy(dtype=float)).all(axis=1)
+    if broken.any():
+        df = df.loc[~broken].copy()          # 値段が欠けた行は足として使えない
+    if df.empty:
+        raise ValueError("使える価格の行がありません")
+    bad = df.index[(df[prices] <= 0).any(axis=1) | (df["volume"] < 0)]
+    if len(bad):
+        raise ValueError(f"価格が0以下、または出来高がマイナスの行が{len(bad)}行あります（最初は {bad[0]}）")
+    bad = df.index[df["low"] > df["high"]]
+    if len(bad):
+        raise ValueError(f"安値が高値より高い行が{len(bad)}行あります（最初は {bad[0]}）")
+    # 高値・安値が始値・終値を含まない行は、含むところまで広げる。Yahooの銀の先物では
+    # 終値（清算値）が高安の外にある日が普通にあり、止めるとファイルごと使えなくなる（2026-12-17）。
+    high, low = df[prices].max(axis=1), df[prices].min(axis=1)
+    widened = int(((high > df["high"]) | (low < df["low"])).sum())
+    df["high"], df["low"] = high, low
     if attach_history:
         enriched = attach_market_history_features(df, source_path or path)
     else:
@@ -616,7 +711,11 @@ def load_ohlcv_csv_df(
     # 変換前の足を控えておく。変換後のフレームだけ見ると
     # 「日足になっている＝これ以上細かくできない」と誤判定するため、
     # 元CSVが何分足だったかを attrs に残す。
-    enriched.attrs["source_bar_minutes"] = _median_bar_minutes(enriched)
+    minutes = _median_bar_minutes(enriched)
+    enriched.attrs["source_bar_minutes"] = minutes
+    enriched.attrs["bar_minutes"] = minutes
+    enriched.attrs["dropped_rows"], enriched.attrs["widened_rows"] = int(broken.sum()), widened
+    enriched.attrs["gap_count"] = int((enriched.index.to_series().diff() > pd.Timedelta(minutes=minutes)).sum())
     if source_path is not None:
         enriched.attrs["source_csv_path"] = str(source_path)
     # 足種変換は最後。マーケット履歴を付けてから畳まないと、
