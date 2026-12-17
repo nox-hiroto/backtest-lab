@@ -47,6 +47,7 @@ class ParamParsingTests(unittest.TestCase):
 
     def test_example_algorithms_produce_valid_signals(self) -> None:
         df = make_frame(np.r_[np.linspace(100, 130, 200), np.linspace(130, 90, 200)])
+        df["btc_close"] = np.linspace(200, 260, len(df))   # BTC を条件に使う見本用
         for path in sorted((ROOT / "examples").glob("*.py")):
             with self.subTest(example=path.name):
                 code = path.read_text(encoding="utf-8")

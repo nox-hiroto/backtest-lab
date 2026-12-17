@@ -28,7 +28,7 @@ def _bootstrap_repo_root() -> None:
 
 _bootstrap_repo_root()
 from app.integration.atomic_io import atomic_write_json
-from app.market.bot_engine_data import load_ohlcv_csv_df
+from app.market.bot_engine_data import load_dual_csv_data, load_ohlcv_csv_df
 from app.market.spec_form import market_history_usage_lines
 from app.market.data_download_dialog import DataDownloadDialog
 
@@ -326,6 +326,8 @@ class BotEngineDesktopApp(tk.Tk):
 
         self.algo_path: Path | None = None
         self.csv_path: Path | None = None
+        # BTC を条件に使うアルゴ用（任意）。読み込むと、売買する銘柄の CSV と時刻で合わせ、btc_open〜btc_volume の列を足す
+        self.btc_csv_path: Path | None = None
         self.algo_code: str = ""
         self.df_data: pd.DataFrame | None = None
         self.param_defs: list[dict] = []
@@ -339,6 +341,7 @@ class BotEngineDesktopApp(tk.Tk):
         self.status_var = tk.StringVar(value="アルゴ .py と OHLCV CSV を読み込むと実行できます。")
         self.algo_var = tk.StringVar(value="")
         self.csv_var = tk.StringVar(value="")
+        self.btc_csv_var = tk.StringVar(value="")
         self.data_info_var = tk.StringVar(value="データ未読込")
 
         self.initial_capital_var = tk.StringVar(value="10000")
@@ -807,7 +810,26 @@ class BotEngineDesktopApp(tk.Tk):
             choose_command=self._choose_csv_file,
             load_command=self._load_csv_from_entry,
         )
-        self._build_info_row(input_grid, 2, "データ概要", self.data_info_var)
+        self.btc_csv_entry = self._build_file_picker_row(
+            input_grid,
+            row=2,
+            label="BTC（条件用）",
+            variable=self.btc_csv_var,
+            choose_command=self._choose_btc_csv_file,
+            load_command=self._load_btc_csv_from_entry,
+        )
+        ttk.Button(input_grid, text="外す", command=self._clear_btc_csv).grid(row=2, column=4, padx=(8, 0), pady=6)
+        tk.Label(
+            input_grid,
+            text="BTCの値動きを条件に使うアルゴだけ必要です（売買するのは上のCSVの銘柄）。足の長さと期間を上のCSVとそろえてください。",
+            bg=PALETTE["panel_alt"],
+            fg=PALETTE["muted"] if "muted" in PALETTE else PALETTE["text"],
+            font=(FONT_NAME, 9),
+            anchor="w",
+            justify="left",
+            wraplength=520,
+        ).grid(row=3, column=1, columnspan=4, sticky="w")
+        self._build_info_row(input_grid, 4, "データ概要", self.data_info_var)
 
         badge_row = tk.Frame(input_card, bg=PALETTE["panel_alt"])
         badge_row.pack(fill="x", padx=14, pady=(0, 14))
@@ -2266,6 +2288,53 @@ class BotEngineDesktopApp(tk.Tk):
         self.csv_var.set(path)
         self._load_csv_from_path(path)
 
+    def _choose_btc_csv_file(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="条件に使う BTC の OHLCV CSV を選択",
+            filetypes=[("CSV", "*.csv"), ("All", "*.*")],
+        )
+        if not path:
+            return
+        self.btc_csv_var.set(path)
+        self._load_btc_csv_from_path(path)
+
+    def _load_btc_csv_from_entry(self) -> None:
+        self._load_btc_csv_from_path(self.btc_csv_var.get())
+
+    def _load_btc_csv_from_path(self, raw_path: str) -> None:
+        path_text = self._clean_path_text(raw_path)
+        if not path_text:
+            self._clear_btc_csv()
+            return
+        path = Path(path_text)
+        if not path.exists() or not path.is_file():
+            messagebox.showerror("BTC CSV読込失敗", f"ファイルが見つかりません:\n{path}", parent=self)
+            return
+        try:
+            load_ohlcv_csv(path)
+        except Exception as exc:
+            messagebox.showerror("BTC CSV読込失敗", str(exc), parent=self)
+            return
+        self.btc_csv_path = path
+        self.btc_csv_var.set(str(path))
+        if self.csv_path is not None:
+            self._load_csv_from_path(str(self.csv_path))
+        else:
+            self._set_status(f"BTC CSVを読み込みました: {path.name}（売買する銘柄の CSV も読み込んでください）")
+
+    def _clear_btc_csv(self) -> None:
+        self.btc_csv_path = None
+        self.btc_csv_var.set("")
+        if self.csv_path is not None:
+            self._load_csv_from_path(str(self.csv_path))
+
+    def _algo_needs_btc(self) -> bool:
+        code = self.algo_code or ""
+        mode = re.search(r"^REQUIRED_DATA_MODE\s*=\s*[\"']dual_csv[\"']", code, re.M)
+        cols = re.search(r"^REQUIRED_COLUMNS\s*=\s*\[[^\]]*[\"']btc_close[\"']", code, re.M)
+        return bool(mode or cols)
+
     def _open_download_dialog(self) -> None:
         initial_dir = self.csv_path.parent if self.csv_path is not None else None
 
@@ -2326,7 +2395,11 @@ class BotEngineDesktopApp(tk.Tk):
             return
 
         try:
-            df_data = load_ohlcv_csv(path)
+            if self.btc_csv_path is not None:
+                # 売買する銘柄が open〜volume、BTC が btc_open〜btc_volume。時刻が両方にある足だけ残る
+                df_data = load_dual_csv_data(str(path), str(self.btc_csv_path))
+            else:
+                df_data = load_ohlcv_csv(path)
         except Exception as exc:
             messagebox.showerror("CSV読込失敗", str(exc), parent=self)
             return
@@ -2337,7 +2410,8 @@ class BotEngineDesktopApp(tk.Tk):
         bar_minutes = estimate_bar_minutes(df_data)
         start = str(df_data.index.min())
         end = str(df_data.index.max())
-        self.data_info_var.set(f"{len(df_data):,} bars / {bar_minutes}分足 / {start} -> {end}")
+        btc_note = f" / BTC条件: {self.btc_csv_path.name}" if self.btc_csv_path is not None else ""
+        self.data_info_var.set(f"{len(df_data):,} bars / {bar_minutes}分足 / {start} -> {end}{btc_note}")
         self._update_badges()
         self._set_status(f"CSV読込完了: {path.name}")
 
@@ -2346,6 +2420,8 @@ class BotEngineDesktopApp(tk.Tk):
         csv_ready = self.csv_path is not None and self.df_data is not None and not self.df_data.empty
         algo_text = f"アルゴOK: {self.algo_path.name}" if algo_ready else "アルゴ未読込"
         csv_text = f"CSV OK: {self.csv_path.name}" if csv_ready else "CSV未読込"
+        if csv_ready and self.btc_csv_path is not None:
+            csv_text += " + BTC"
         param_text = f"PARAM {len(self.param_defs)}件"
 
         self.algo_badge.configure(
@@ -2539,6 +2615,14 @@ class BotEngineDesktopApp(tk.Tk):
             return False
         if self.df_data is None or self.df_data.empty:
             messagebox.showwarning("未読込", "CSVを先に読み込んでください。", parent=self)
+            return False
+        if self._algo_needs_btc() and "btc_close" not in self.df_data.columns:
+            messagebox.showwarning(
+                "BTCのCSVが必要",
+                "このアルゴは BTC の値動きを条件に使います。\n"
+                "「BTC（条件用）」に、上のCSVと同じ足の長さの BTC の OHLCV CSV を読み込んでください。",
+                parent=self,
+            )
             return False
         return True
 
