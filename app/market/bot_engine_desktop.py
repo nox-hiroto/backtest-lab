@@ -113,6 +113,10 @@ PALETTE = {
 }
 
 
+LEV_SPOT = "現物（レバなし）"
+LEV_MODE_OPTIONS = [LEV_SPOT, "先物：分離マージン", "先物：クロスマージン"]
+
+
 def load_ohlcv_csv(path: str | Path, interval_label: str | None = None) -> pd.DataFrame:
     df = load_ohlcv_csv_df(path, interval_label=interval_label)
     df = df.dropna(subset=["open", "high", "low", "close", "volume"])
@@ -346,6 +350,10 @@ class BotEngineDesktopApp(tk.Tk):
 
         self.initial_capital_var = tk.StringVar(value="10000")
         self.position_size_var = tk.StringVar(value="100")
+        # レバレッジ（先物）。現物のときは倍率と資金調達率を使わない
+        self.lev_mode_var = tk.StringVar(value=LEV_SPOT)
+        self.leverage_var = tk.StringVar(value="2")
+        self.funding_rate_var = tk.StringVar(value="0.0")
         self.tp_pct_var = tk.StringVar(value="5.0")
         self.sl_pct_var = tk.StringVar(value="3.0")
         self.fee_rate_var = tk.StringVar(value="0.0")
@@ -873,6 +881,15 @@ class BotEngineDesktopApp(tk.Tk):
             sticky="w",
             pady=(6, 0),
         )
+        self._form_row(
+            settings_grid,
+            "マージン",
+            ttk.Combobox(settings_grid, textvariable=self.lev_mode_var, values=LEV_MODE_OPTIONS, state="readonly"),
+            4,
+            0,
+        )
+        self._form_row(settings_grid, "レバレッジ倍率", ttk.Entry(settings_grid, textvariable=self.leverage_var), 4, 2)
+        self._form_row(settings_grid, "資金調達率 (%/8h)", ttk.Entry(settings_grid, textvariable=self.funding_rate_var), 5, 0)
 
         params_card = self._card(
             parent,
@@ -2380,8 +2397,28 @@ class BotEngineDesktopApp(tk.Tk):
         self.param_defs = param_defs
         self.algo_var.set(str(path))
         self._rebuild_param_controls()
+        lev_note = self._apply_leverage_recommendation(code)
         self._update_badges()
-        self._set_status(f"アルゴ読込完了: {path.name} / PARAM {len(param_defs)}件")
+        self._set_status(f"アルゴ読込完了: {path.name} / PARAM {len(param_defs)}件{lev_note}")
+
+    def _apply_leverage_recommendation(self, code: str) -> str:
+        """アルゴが algo_info で先物を勧めていれば、読み込んだときだけマージン・倍率を合わせる。
+        そのあと手で変えた値は、次にアルゴを読み込むまで残る。"""
+        mode = re.search(r"[\"']recommended_backtest_mode[\"']\s*:\s*[\"']([a-z_]+)", code)
+        if not mode or mode.group(1).lower() != "leveraged":
+            self.lev_mode_var.set(LEV_SPOT)
+            return ""
+        margin = re.search(r"[\"']recommended_margin_mode[\"']\s*:\s*[\"']([a-z]+)", code)
+        self.lev_mode_var.set("先物：クロスマージン" if margin and margin.group(1).lower() == "cross" else "先物：分離マージン")
+        lev = re.search(r"[\"']recommended_leverage[\"']\s*:\s*([0-9.]+)", code)
+        if lev:
+            try:
+                value = float(lev.group(1))
+                if value >= 1.0:
+                    self.leverage_var.set(f"{value:g}")
+            except ValueError:
+                pass
+        return f" / アルゴの推奨で {self.lev_mode_var.get()}・{self.leverage_var.get()}倍にしました"
 
     def _load_csv_from_path(self, raw_path: str) -> None:
         path_text = self._clean_path_text(raw_path)
@@ -2607,6 +2644,9 @@ class BotEngineDesktopApp(tk.Tk):
             "fee_rate": float(self.fee_rate_var.get()),
             "exit_mode": str(self.exit_mode_var.get() or "TP/SL（利確・損切り）"),
             "allow_short": bool(self.allow_short_var.get()),
+            "lev_mode": str(self.lev_mode_var.get() or LEV_SPOT),
+            "leverage": max(1.0, float(self.leverage_var.get() or "1")),
+            "funding_rate": float(self.funding_rate_var.get() or "0"),
         }
 
     def _validate_engine_ready(self) -> bool:
@@ -2641,20 +2681,47 @@ class BotEngineDesktopApp(tk.Tk):
         self.update_idletasks()
 
         try:
-            signals = execute_algo(self.algo_code, self.df_data.copy(), params)
-            result = run_backtest(
-                self.df_data,
-                signals,
-                initial_capital=float(settings["initial_capital"]),
-                position_size_pct=float(settings["position_size_pct"]),
-                tp_pct=float(settings["tp_pct"]),
-                sl_pct=float(settings["sl_pct"]),
-                exit_mode="tp_sl" if "TP/SL" in str(settings["exit_mode"]) else "signal",
-                allow_short=bool(settings["allow_short"]),
-                fee_rate=float(settings["fee_rate"]),
-                algo_params=params,
-            )
-            metrics = build_backtest_metrics(result, float(settings["initial_capital"]))
+            if settings["lev_mode"] != LEV_SPOT:
+                # 先物（分離・クロス）：建玉の倍率・ロスカット・資金調達料を入れて回す
+                bundle = _run_single_with_result(
+                    algo_code=self.algo_code,
+                    df=self.df_data,
+                    params=params,
+                    tp_pct=float(settings["tp_pct"]),
+                    sl_pct=float(settings["sl_pct"]),
+                    exit_mode=str(settings["exit_mode"]),
+                    allow_short=bool(settings["allow_short"]),
+                    fee_rate=float(settings["fee_rate"]),
+                    initial_capital=float(settings["initial_capital"]),
+                    position_size_pct=float(settings["position_size_pct"]),
+                    lev_mode=str(settings["lev_mode"]),
+                    leverage=float(settings["leverage"]),
+                    funding_rate=float(settings["funding_rate"]),
+                    bar_minutes=estimate_bar_minutes(self.df_data),
+                    backtest_mode="通常（単一資産）",
+                )
+                if not bundle or not bundle.get("result"):
+                    # 中で起きたエラーは握りつぶされて空になるので、合図の計算だけ回し直して本当の理由を出す
+                    execute_algo(self.algo_code, self.df_data.copy(), params)
+                    raise ValueError("レバレッジのバックテストの結果が空でした。")
+                result = dict(bundle["result"])
+                metrics = dict(bundle.get("metrics") or {})
+                metrics.setdefault("initial_capital", float(settings["initial_capital"]))
+            else:
+                signals = execute_algo(self.algo_code, self.df_data.copy(), params)
+                result = run_backtest(
+                    self.df_data,
+                    signals,
+                    initial_capital=float(settings["initial_capital"]),
+                    position_size_pct=float(settings["position_size_pct"]),
+                    tp_pct=float(settings["tp_pct"]),
+                    sl_pct=float(settings["sl_pct"]),
+                    exit_mode="tp_sl" if "TP/SL" in str(settings["exit_mode"]) else "signal",
+                    allow_short=bool(settings["allow_short"]),
+                    fee_rate=float(settings["fee_rate"]),
+                    algo_params=params,
+                )
+                metrics = build_backtest_metrics(result, float(settings["initial_capital"]))
         except Exception as exc:
             messagebox.showerror("バックテスト失敗", str(exc), parent=self)
             self._set_status("バックテスト失敗")
@@ -2851,9 +2918,9 @@ class BotEngineDesktopApp(tk.Tk):
                 fee_rate=float(settings["fee_rate"]),
                 initial_capital=float(settings["initial_capital"]),
                 position_size_pct=float(settings["position_size_pct"]),
-                lev_mode="現物（レバなし）",
-                leverage=1.0,
-                funding_rate=0.0,
+                lev_mode=str(settings.get("lev_mode") or LEV_SPOT),
+                leverage=float(settings.get("leverage") or 1.0),
+                funding_rate=float(settings.get("funding_rate") or 0.0),
                 bar_minutes=bar_minutes,
                 backtest_mode="通常（単一資産）",
             )
@@ -3095,6 +3162,9 @@ class BotEngineDesktopApp(tk.Tk):
             "fee_rate": str(self.fee_rate_var.get() or "").strip(),
             "exit_mode": str(self.exit_mode_var.get() or "").strip(),
             "allow_short": bool(self.allow_short_var.get()),
+            "lev_mode": str(self.lev_mode_var.get() or "").strip(),
+            "leverage": str(self.leverage_var.get() or "").strip(),
+            "funding_rate_pct_per_8h": str(self.funding_rate_var.get() or "").strip(),
         }
 
     def _build_spec_markdown(self) -> str:
