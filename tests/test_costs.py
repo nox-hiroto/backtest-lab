@@ -43,6 +43,35 @@ class CostTest(unittest.TestCase):
         with_maker = self.run_bt(fee_rate=0.00075, maker_fee_rate=0.0003)
         self.assertGreater(with_maker["final_capital"], taker_only["final_capital"])
 
+    def test_buy_and_hold_matches_one_market_round_trip(self) -> None:
+        for fee, slip in [(0, 0), (0.00075, 0), (0, 0.1), (0.00075, 0.1)]:
+            with self.subTest(fee=fee, slippage=slip):
+                costs = dict(fee_rate=fee, slippage_pct=slip)
+                equity = core._hold_equity(self.df.close, 10000.0, **costs)
+                result = core.run_backtest(
+                    self.df, buy_first(self.df), initial_capital=10000.0,
+                    position_size_pct=100, tp_pct=50, sl_pct=50, maker_fee_rate=0.0003, **costs,
+                )
+                self.assertEqual(len(result["trades"]), 1)
+                self.assertAlmostEqual(equity.iloc[-1], result["final_capital"])
+
+    def test_hold_marks_to_market_without_repeated_costs(self) -> None:
+        prices = frame(np.array([100, 120, 120, 110])).close
+        equity = core._hold_equity(prices, 10000.0, fee_rate=0.001, slippage_pct=0.2)
+        units = 9990 / 100.2
+        np.testing.assert_allclose(equity, [100*units, 120*units, 120*units, 110*units*.998*.999])
+        self.assertTrue(equity.index.equals(prices.index))
+        self.assertEqual(prices.tolist(), [100, 120, 120, 110])
+
+    def test_hold_single_bar_charges_both_sides_once(self) -> None:
+        equity = core._hold_equity(self.df.close.iloc[:1], 1000, fee_rate=0.001, slippage_pct=0.2)
+        self.assertAlmostEqual(equity.iloc[0], 1000 * .999**2 * .998 / 1.002)
+
+    def test_hold_rejects_invalid_costs(self) -> None:
+        for fee, slip in [(1, 0), (-.1, 0), (0, 100), (0, -.1), (float("nan"), 0)]:
+            with self.subTest(fee=fee, slippage=slip), self.assertRaises(ValueError):
+                core._hold_equity(self.df.close, 1000, fee_rate=fee, slippage_pct=slip)
+
 
 if __name__ == "__main__":
     unittest.main()

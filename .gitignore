@@ -3,6 +3,7 @@
 data/
 exports/
 *.png
+!docs/demo-comparison.png
 
 # 個人の設定・記録
 *config*.json

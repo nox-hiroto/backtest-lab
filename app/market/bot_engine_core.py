@@ -4410,7 +4410,7 @@ def _make_chart_fig(facecolor="#0a0e14"):
     """共通のFigure設定を返すヘルパー"""
     BG = facecolor
     PANEL  = "#111820"; GRID   = "#1e2836"; BORDER = "#2a3a4a"
-    TEXT1  = "#e8edf2"; TEXT2  = "#7a8fa0"; TEXT3  = "#3a5060"
+    TEXT1  = "#e8edf2"; TEXT2  = "#a8b8c8"; TEXT3  = "#8c9fb2"
     BLUE   = "#4da8da"; GREEN  = "#3dba6f"; RED    = "#e05c5c"
     return BG, PANEL, GRID, BORDER, TEXT1, TEXT2, TEXT3, BLUE, GREEN, RED
 
@@ -4478,6 +4478,36 @@ def _resolve_export_title(title: object = "", fallback: object = "") -> str:
         _fallback = _fallback[:-3]
     return _fallback or "BOT検証"
 
+def _format_history_axes(ax, mdates, mticker) -> None:
+    """Use the same readable date/amount scale for hourly and multi-year charts."""
+    locator = mdates.AutoDateLocator(minticks=4, maxticks=10)
+    ax.xaxis.set_major_locator(locator)
+    ax.xaxis.set_major_formatter(mdates.AutoDateFormatter(locator))
+    ax.yaxis.set_major_formatter(mticker.StrMethodFormatter("{x:,.6g}"))
+
+
+def _hold_equity(prices: pd.Series, initial_capital: float, *,
+                 fee_rate: float = 0.0, slippage_pct: float = 0.0) -> pd.Series:
+    """最初の終値で全額購入し、途中は終値で評価、最後の終値で全額売却する。"""
+    if not isinstance(prices.index, pd.DatetimeIndex) or prices.index.hasnans:
+        # A RangeIndex converted by pd.to_datetime silently plots the series in 1970.
+        raise ValueError("保有比較にはローソク足の日時が必要です。CSV の time 列を確認してください。")
+    if prices.empty or not math.isfinite(initial_capital) or initial_capital <= 0:
+        raise ValueError("保有比較には価格データと正の初期資産が必要です。")
+    if not (0 <= fee_rate < 1 and 0 <= slippage_pct < 100):
+        raise ValueError("保有比較の手数料率とスリッページを確認してください。")
+    prices = pd.to_numeric(prices, errors="coerce").sort_index(kind="stable")
+    if not np.isfinite(prices).all() or prices.iloc[0] <= 0 or (prices < 0).any():
+        raise ValueError("保有比較に使う終値を確認してください。")
+    # 成行の買いと売りに各1回だけ費用を適用する。保有中は数量を変えない。
+    buy = _apply_slippage(prices.iloc[0], 1, slippage_pct, is_entry=True)
+    units = initial_capital * (1.0 - fee_rate) / buy
+    equity = (prices * units).rename("equity")
+    sell = _apply_slippage(prices.iloc[-1], 1, slippage_pct, is_entry=False)
+    equity.iloc[-1] = units * sell * (1.0 - fee_rate)
+    return equity
+
+
 def _export_equity_png(
     eq_df: pd.DataFrame,
     trades: list[dict],
@@ -4519,9 +4549,7 @@ def _export_equity_png(
         ax.fill_between(eq_times, eq_vals, initial_capital,
                         where=eq_vals < initial_capital,  alpha=0.15, color=RED,   zorder=2, interpolate=True)
         ax.axhline(initial_capital, color=BORDER, linewidth=1.2, linestyle="--", zorder=3)
-        ax.text(eq_times.iloc[0] if hasattr(eq_times, "iloc") else eq_times[0],
-                initial_capital, f"  {initial_capital:,.0f}",
-                color=TEXT3, fontsize=8, va="bottom", zorder=5)
+        ax.set_ylabel("資産額（USD）", color=TEXT2, fontsize=9)
 
         step = max(1, len(trades) // 200)
         for t in trades[::step]:
@@ -4535,28 +4563,28 @@ def _export_equity_png(
             except Exception:
                 pass
 
-        ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{x/1000:.0f}k"))
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y/%m"))
-        ax.xaxis.set_major_locator(mdates.MonthLocator(interval=2))
+        _format_history_axes(ax, mdates, mticker)
         plt.setp(ax.xaxis.get_majorticklabels(), rotation=0, ha="center")
-        _pad = (max(eq_vals) - min(eq_vals)) * 0.05
+        _pad = (max(eq_vals) - min(eq_vals)) * 0.05 or max(abs(initial_capital) * 0.02, 0.01)
         ax.set_ylim(min(eq_vals) - _pad, max(eq_vals) + _pad)
 
     # ヘッダー
+    pair = pair if len(pair) <= 26 else pair[:20] + "…"
     meta_parts = [p for p in [pair, timeframe] if p]
     if period_from or period_to:
         meta_parts.append(f"{period_from or '?'} – {period_to or '?'}")
-    fig.text(0.06, 0.960, title or "Asset Transition",
+    short_title = title if len(title) <= 25 else title[:16] + "…" + title[-7:]
+    fig.text(0.06, 0.960, short_title or "資産推移",
              color=TEXT1, fontsize=14, fontweight="bold", va="center")
     fig.text(0.06, 0.935, "  ·  ".join(meta_parts), color=TEXT2, fontsize=9, va="center")
 
     badges = [
-        (f"{'+' if total_return>=0 else ''}{total_return:.2f}%", "Total Return", ret_col),
-        (f"{win_rate:.1f}%",  "Win Rate",      TEXT1),
-        (f"{pf:.2f}",         "Profit Factor", TEXT1),
-        (f"{max_dd:.1f}%",    "Max DD",        RED if max_dd > 20 else TEXT1),
-        (f"{n_trades:,}",     "Trades",        TEXT1),
-        (f"{final_cap:,.0f}", "Final Capital", ret_col),
+        (f"{'+' if total_return>=0 else ''}{total_return:.2f}%", "総リターン", ret_col),
+        (f"{win_rate:.1f}%",  "勝率",          TEXT1),
+        (f"{pf:.2f}",         "プロフィットファクター", TEXT1),
+        (f"{max_dd:.1f}%",    "最大の落ち込み", RED if max_dd > 20 else TEXT1),
+        (f"{n_trades:,}",     "取引回数",      TEXT1),
+        (f"{final_cap:,.0f}", "最終資産（USD）", ret_col),
     ]
     bx = 0.97
     for val, lbl, col in reversed(badges):
@@ -4567,7 +4595,7 @@ def _export_equity_png(
                               color=BORDER, linewidth=0.8))
     fig.text(0.97, 0.015, f"Generated {datetime.now(JST).strftime('%Y-%m-%d %H:%M JST')}",
              color=TEXT3, fontsize=7, ha="right")
-    fig.subplots_adjust(left=0.06, right=0.97, top=0.91, bottom=0.07)
+    fig.subplots_adjust(left=0.07, right=0.97, top=0.90, bottom=0.07)
     return _png_bytes_note_hd(fig, BG)
 
 def _export_hodl_comparison_png(
@@ -4581,8 +4609,12 @@ def _export_hodl_comparison_png(
     timeframe: str = "",
     period_from: str = "",
     period_to: str = "",
+    strategy_name: str = "",
+    *,
+    fee_rate: float = 0.0,
+    slippage_pct: float = 0.0,
 ) -> bytes:
-    """Bot資産推移 vs ガチホ比較チャート PNG（1920x1080）。"""
+    """戦略と単純保有の資産推移を比較する PNG（1920x1080）。"""
     _, plt, mticker, mdates, _ = _mpl_imports()
     BG, PANEL, GRID, BORDER, TEXT1, TEXT2, TEXT3, BLUE, GREEN, RED = _make_chart_fig()
     AMBER = "#e0a840"
@@ -4590,9 +4622,9 @@ def _export_hodl_comparison_png(
     eq_times = pd.to_datetime(eq_df["time"], errors="coerce") if not eq_df.empty else pd.DatetimeIndex([])
     eq_vals  = eq_df["equity"].to_numpy() if not eq_df.empty else np.array([initial_capital])
 
-    price_clean = pd.to_numeric(price_series, errors="coerce").ffill().bfill()
-    price_norm  = price_clean / float(price_clean.iloc[0]) * initial_capital if len(price_clean) else price_clean
-    hodl_final  = float(price_norm.iloc[-1]) if len(price_norm) else initial_capital
+    price_norm = _hold_equity(price_series, initial_capital,
+                              fee_rate=fee_rate, slippage_pct=slippage_pct)
+    hodl_final = float(price_norm.iloc[-1])
     hodl_ret    = (hodl_final - initial_capital) / initial_capital * 100
     bot_ret     = (final_capital - initial_capital) / initial_capital * 100
     excess_ret  = bot_ret - hodl_ret
@@ -4600,8 +4632,8 @@ def _export_hodl_comparison_png(
     from matplotlib.gridspec import GridSpec as _GS
     fig = plt.figure(figsize=_NOTE_EXPORT_FIGSIZE, facecolor=BG)
     gs = _GS(2, 1, figure=fig,
-             left=0.055, right=0.97, top=0.88, bottom=0.04,
-             hspace=0.06, height_ratios=[0.72, 0.28])
+             left=0.07, right=0.97, top=0.90, bottom=0.04,
+             hspace=0.15, height_ratios=[0.78, 0.22])
     ax_main = fig.add_subplot(gs[0])
     ax_card = fig.add_subplot(gs[1])
     ax_card.axis("off")
@@ -4615,18 +4647,17 @@ def _export_hodl_comparison_png(
 
     if len(price_norm) > 1:
         _pt = price_norm.index
-        if not hasattr(_pt[0], 'strftime'):
-            _pt = pd.to_datetime(_pt, errors='coerce')
         ax_main.plot(_pt, price_norm.values,
                      color=AMBER, linewidth=1.6, linestyle="--",
-                     zorder=2, label=f"ガチホ（{symbol or pair}）", alpha=0.85)
+                     zorder=2, label=f"買って保有（片道の手数料 {fee_rate * 100:g}%・滑り {slippage_pct:g}%）",
+                     alpha=0.95)
         ax_main.fill_between(_pt, price_norm.values, initial_capital,
                              alpha=0.07, color=AMBER, zorder=1, interpolate=True)
 
     if len(eq_times) > 1:
         ax_main.plot(eq_times, eq_vals,
                      color=BLUE, linewidth=2.0, zorder=4,
-                     label="Bot 資産", solid_capstyle="round")
+                     label="戦略", solid_capstyle="round")
         ax_main.fill_between(eq_times, eq_vals, initial_capital,
                              where=eq_vals >= initial_capital,
                              alpha=0.12, color=GREEN, zorder=3, interpolate=True)
@@ -4635,10 +4666,7 @@ def _export_hodl_comparison_png(
                              alpha=0.12, color=RED, zorder=3, interpolate=True)
 
     ax_main.axhline(initial_capital, color=BORDER, linewidth=1.2, linestyle="--", zorder=3)
-    if len(eq_times) > 0:
-        ax_main.text(eq_times.iloc[0] if hasattr(eq_times, 'iloc') else eq_times[0],
-                     initial_capital, f"  {initial_capital:,.0f}",
-                     color=TEXT3, fontsize=7.5, va="bottom", zorder=5)
+    ax_main.set_ylabel("資産額（USD）", color=TEXT2, fontsize=9)
 
     step = max(1, len(trades) // 200)
     for t in trades[::step]:
@@ -4652,27 +4680,25 @@ def _export_hodl_comparison_png(
         except Exception:
             pass
 
-    ax_main.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{x/1000:.0f}k"))
-    ax_main.xaxis.set_major_formatter(mdates.DateFormatter("%Y/%m"))
-    ax_main.xaxis.set_major_locator(mdates.MonthLocator(interval=2))
+    _format_history_axes(ax_main, mdates, mticker)
     plt.setp(ax_main.xaxis.get_majorticklabels(), rotation=0, ha="center")
     _all_y = list(eq_vals) + (list(price_norm.values) if len(price_norm) else [])
     if _all_y:
-        _pad = (max(_all_y) - min(_all_y)) * 0.05
+        _pad = (max(_all_y) - min(_all_y)) * 0.05 or max(abs(initial_capital) * 0.02, 0.01)
         ax_main.set_ylim(min(_all_y) - _pad, max(_all_y) + _pad)
     ax_main.legend(loc="upper left", fontsize=8.5,
                    facecolor=PANEL, edgecolor=BORDER,
                    labelcolor=TEXT1, framealpha=0.9)
 
     cards = [
-        ("🤖  Bot リターン",    f"{bot_ret:+.2f}%",
+        ("戦略の総リターン", f"{bot_ret:+.2f}%",
          f"${final_capital - initial_capital:+,.0f}",
          GREEN if bot_ret >= 0 else RED),
-        ("💎  ガチホ リターン", f"{hodl_ret:+.2f}%",
+        ("買って保有した場合", f"{hodl_ret:+.2f}%",
          f"${hodl_final - initial_capital:+,.0f}",
          GREEN if hodl_ret >= 0 else RED),
-        ("⚔️  Bot 超過リターン", f"{excess_ret:+.2f}%",
-         "Bot 優勢 ✓" if excess_ret >= 0 else "ガチホ 優勢",
+        ("戦略と保有の差", f"{excess_ret:+.2f} ポイント",
+         f"${final_capital - hodl_final:+,.0f}",
          GREEN if excess_ret >= 0 else AMBER),
     ]
     cw = 1.0 / 3
@@ -4690,15 +4716,20 @@ def _export_hodl_comparison_png(
                      color=TEXT2, fontsize=9.5,
                      ha="center", va="center", zorder=2)
         ax_card.text(cx, 0.15, lbl,  transform=ax_card.transAxes,
-                     color=TEXT3, fontsize=8,
+                     color=TEXT1, fontsize=10,
                      ha="center", va="center", zorder=2)
 
-    _title_parts = [p for p in [symbol or pair, timeframe] if p]
+    name = str(symbol or pair)
+    if len(name) > 55:
+        name = name[:32] + "…" + name[-19:]
+    _title_parts = [p for p in [name, timeframe] if p]
     if period_from or period_to:
         _title_parts.append(f"{period_from or '?'} – {period_to or '?'}")
-    fig.text(0.055, 0.957,
-             f"{'  ·  '.join(_title_parts)} | Bot vs ガチホ 比較" if _title_parts else "Bot vs ガチホ 比較",
-             color=TEXT1, fontsize=13, fontweight="bold", va="center")
+    title = "戦略と保有の比較"
+    if strategy_name:
+        title += "   /   " + (strategy_name if len(strategy_name) <= 55 else strategy_name[:52] + "…")
+    fig.text(0.055, 0.963, title, color=TEXT1, fontsize=14, fontweight="bold", va="center")
+    fig.text(0.055, 0.935, "  ·  ".join(_title_parts), color=TEXT2, fontsize=10, va="center")
     fig.add_artist(plt.Line2D([0.055, 0.97], [0.920, 0.920],
                               transform=fig.transFigure, color=BORDER, linewidth=0.8))
     fig.text(0.97, 0.015,
