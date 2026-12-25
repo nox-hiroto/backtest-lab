@@ -1042,7 +1042,11 @@ def _apply_dynamic_exits(
     # 成績が実際より良く出た（検証ノート15のETH日足 TRAIL 2%で +4,077%・DD 6.9%）。
     # 今は ①前の足までの最高値・発動状態で、この足の不利な側（ロングは安値）を見る
     #      ②この足の有利な側（ロングは高値）で最高値を更新し、発動を判定する
-    #      ③更新後の止め値は、終値がそれを越えて戻っていたとき（＝高値の後に通過したのが確実）だけ決済
+    #      ③建値は、発動した足の終値が建値を割って戻っていたときだけ、その足で決済する（線が動かないので通過は確実）
+    # トレーリングの線は、同じ足で引き上げた分をその足では使わない。次の足から使う（2026-12-25）。
+    # 前は「終値が更新後の線を割っていたら、その線で決済」していた。割ったのは確実でも、最高値に着く前の
+    # 小さな戻しで先に切れていることが多く、幅が足の値幅より狭いと成績が実際より大きく良く出た。
+    # 線を越えて始まった次の足は、その始値で降りる。幅が足の値幅よりずっと広い設定では、実際よりやや低く出ることがある。
     worst_price = low_price if direction == 1 else high_price
     best_price = high_price if direction == 1 else low_price
     best_profit_pct = (best_price - entry_price) / entry_price * 100.0 * direction
@@ -1080,11 +1084,6 @@ def _apply_dynamic_exits(
         pos["peak_price"] = peak
         if not pos.get("trail_armed") and best_profit_pct >= trail_activate:
             pos["trail_armed"] = True
-        if pos.get("trail_armed"):
-            stop_price = peak * (1.0 - trail_pct / 100.0 * direction)
-            if crossed(stop_price, close_price):
-                close_fn(pos, qty(), stop_price, trail_label, exit_ts, bar_i)
-                return True
 
     return False
 
